@@ -144,11 +144,12 @@ function buildSyntheticTiff({
   lonDms,
   altMeters,
   altRef = 0,
+  orientation = 1,
 }) {
   const ifd0DraftEntries = [
     asciiEntry(0x010f, make),
     asciiEntry(0x0110, model),
-    shortEntry(0x0112, 1, le),
+    shortEntry(0x0112, orientation, le),
     asciiEntry(0x0131, "OfflineTest 1.0"),
     asciiEntry(0x0132, dateTime),
     longEntry(0x8769, 0, le),
@@ -189,7 +190,7 @@ function buildSyntheticTiff({
   const ifd0FinalEntries = [
     asciiEntry(0x010f, make),
     asciiEntry(0x0110, model),
-    shortEntry(0x0112, 1, le),
+    shortEntry(0x0112, orientation, le),
     asciiEntry(0x0131, "OfflineTest 1.0"),
     asciiEntry(0x0132, dateTime),
     longEntry(0x8769, exifOffset, le),
@@ -682,6 +683,442 @@ describe("EXIF/GPS binary parser & lossless JPEG scrubber", () => {
     } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }
+  });
+
+  it("walks progressive multi-scan JPEGs, strips inter-scan COM/APPn, and drops trailing Motion Photo data after EOI (Issue 1)", () => {
+    const parts = [];
+    parts.push(new Uint8Array([0xff, 0xd8])); // SOI
+    const jfif = Buffer.from([0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+    parts.push(makeJpegSegment(0xe0, jfif));
+
+    const dqt = new Uint8Array(65);
+    dqt[0] = 0;
+    dqt.fill(16, 1);
+    parts.push(makeJpegSegment(0xdb, dqt));
+
+    // SOF2 (Progressive DCT)
+    const sof2 = new Uint8Array([0x08, 0x04, 0x00, 0x06, 0x00, 0x01, 0x01, 0x11, 0x00]);
+    parts.push(makeJpegSegment(0xc2, sof2));
+
+    // DRI (Restart interval)
+    parts.push(makeJpegSegment(0xdd, new Uint8Array([0x00, 0x04])));
+
+    // DHT 1
+    parts.push(makeJpegSegment(0xc4, new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])));
+
+    // Scan 1 with byte-stuffed 0xFF 0x00 and RST0/RST1 restart markers
+    const scan1 = Buffer.from([
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+      0x11, 0x22, 0xff, 0x00, 0x33, 0xff, 0xd0, 0x44, 0x55, 0xff, 0xd1, 0x66,
+    ]);
+    parts.push(scan1);
+
+    // Inter-scan COM comment AND inter-scan APP1 metadata placed BETWEEN scans!
+    parts.push(makeJpegSegment(0xfe, Buffer.from("SECRET INTER-SCAN COMMENT", "utf8")));
+    parts.push(makeJpegSegment(0xe1, Buffer.from("InterScanSecretMetadata", "ascii")));
+
+    // DHT 2 between scans (MUST be preserved!)
+    const dht2 = makeJpegSegment(0xc4, new Uint8Array([0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01]));
+    parts.push(dht2);
+
+    // Scan 2
+    const scan2 = Buffer.from([
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x01, 0x3f, 0x00,
+      0xaa, 0xbb, 0xff, 0x00, 0xcc, 0xdd, 0xff, 0xd2, 0xee,
+    ]);
+    parts.push(scan2);
+
+    // EOI
+    parts.push(new Uint8Array([0xff, 0xd9]));
+
+    // Appended Motion Photo MP4 trailing payload AFTER EOI
+    const motionPhotoTrailer = Buffer.from("ftypmp42MOTION_PHOTO_SECRET_VIDEO_PAYLOAD_1234567890", "ascii");
+    parts.push(motionPhotoTrailer);
+
+    const progressiveJpeg = Buffer.concat(parts);
+
+    const meta = exif.parseImageMetadata(progressiveJpeg, "motion-progressive.jpg");
+    assert.equal(meta.hasValidStructure, true);
+    assert.equal(meta.isTruncated, false);
+    assert.equal(meta.hasCom, true);
+    assert.equal(meta.hasExif, true);
+    assert.equal(meta.hasTrailingData, true);
+    assert.equal(meta.trailingByteCount, motionPhotoTrailer.length);
+    assert.ok(meta.metadataKinds.includes("Trailing Data"));
+    assert.ok(meta.metadataKinds.includes("JPEG Comment"));
+
+    const scrub = exif.scrubJpegLossless(progressiveJpeg);
+    assert.equal(scrub.verifiedClean, true);
+    assert.equal(scrub.verification.hasTrailingData, false);
+    assert.equal(scrub.verification.hasCom, false);
+    assert.equal(scrub.verification.hasExif, false);
+    assert.equal(scrub.verification.hasAnyMetadata, false);
+
+    const cleanBuf = Buffer.from(scrub.cleanBytes);
+    assert.equal(cleanBuf.includes(Buffer.from("SECRET INTER-SCAN COMMENT")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("InterScanSecretMetadata")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("MOTION_PHOTO_SECRET_VIDEO_PAYLOAD")), false);
+    // Ends strictly at EOI (0xFF 0xD9)
+    assert.equal(cleanBuf[cleanBuf.length - 2], 0xff);
+    assert.equal(cleanBuf[cleanBuf.length - 1], 0xd9);
+    // Both SOS scans + inter-scan DHT MUST survive byte-for-byte intact
+    assert.ok(cleanBuf.includes(scan1), "Scan 1 bytes must survive intact");
+    assert.ok(cleanBuf.includes(dht2), "Inter-scan DHT must survive intact");
+    assert.ok(cleanBuf.includes(scan2), "Scan 2 bytes must survive intact");
+  });
+
+  it("rejects truncated and corrupt JPEGs without SOS/EOI and never reports verifiedClean (Issue 2)", () => {
+    const tiffII = buildSyntheticTiff({
+      le: true,
+      make: "Apple",
+      model: "iPhone 16 Pro",
+      lensModel: "Main",
+      dateTime: "2026:02:01 12:00:00",
+      offsetTime: "+00:00",
+      latRef: "N",
+      latDms: [[37, 1], [44, 1], [0, 1]],
+      lonRef: "W",
+      lonDms: [[122, 1], [25, 1], [0, 1]],
+      altMeters: 20,
+    });
+
+    // Case A: Truncated APP1 segment whose length exceeds file bounds (still contains readable EXIF!)
+    const exifPayload = Buffer.concat([Buffer.from("Exif\0\0", "ascii"), Buffer.from(tiffII)]);
+    const truncatedApp1 = Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0x20, 0x00]), // declares 8192-byte APP1
+      exifPayload.subarray(0, 60), // truncated!
+    ]);
+    const truncMetaA = exif.parseImageMetadata(truncatedApp1, "truncated-app1.jpg");
+    assert.equal(truncMetaA.isTruncated, true);
+    assert.equal(truncMetaA.hasValidStructure, false);
+    assert.throws(() => exif.scrubJpegLossless(truncatedApp1), /Invalid or truncated JPEG image/);
+
+    // Case B: JPEG with SOI + DQT + SOF0 + EOI but NO SOS scan
+    const noSosJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      makeJpegSegment(0xc0, new Uint8Array([0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x00])),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+    assert.throws(() => exif.scrubJpegLossless(noSosJpeg), /Invalid or truncated JPEG image/);
+
+    // Case C: JPEG truncated inside SOS entropy scan (missing EOI)
+    const noEoiJpeg = Buffer.concat([
+      Buffer.from([0xff, 0xd8]),
+      makeJpegSegment(0xc0, new Uint8Array([0x08, 0x01, 0x00, 0x01, 0x00, 0x01, 0x01, 0x11, 0x00])),
+      Buffer.from([0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x12, 0x34, 0x56]),
+    ]);
+    const truncMetaC = exif.parseImageMetadata(noEoiJpeg, "truncated-scan.jpg");
+    assert.equal(truncMetaC.isTruncated, true);
+    assert.equal(truncMetaC.hasValidStructure, false);
+    assert.throws(() => exif.scrubJpegLossless(noEoiJpeg), /Invalid or truncated JPEG image/);
+
+    // Case D: scrubPhotoFile throws on truncated JPEG and does NOT write an output file
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "raycast-exif-trunc-"));
+    try {
+      const badPath = path.join(workDir, "broken.jpg");
+      fs.writeFileSync(badPath, truncatedApp1);
+      assert.throws(() => files.scrubPhotoFile(badPath), /Invalid or truncated JPEG image/);
+      assert.equal(fs.existsSync(path.join(workDir, "broken-clean.jpg")), false);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("preserves EXIF Orientation (tags 2..8) via minimal 1-tag APP1 while stripping all private metadata (Issue 3)", () => {
+    const portraitTiff = buildSyntheticTiff({
+      le: true,
+      make: "Apple",
+      model: "iPhone 16 Pro Max",
+      lensModel: "Secret Lens 24mm",
+      dateTime: "2026:03:14 15:09:26",
+      offsetTime: "-07:00",
+      latRef: "N",
+      latDms: [[37, 1], [46, 1], [290, 10]],
+      lonRef: "W",
+      lonDms: [[122, 1], [25, 1], [90, 10]],
+      altMeters: 52,
+      orientation: 6, // Rotated 90 deg CW (portrait iPhone photo)
+    });
+
+    const { jpegBytes, sosAndPayload } = buildSyntheticJpeg({
+      tiffBytes: portraitTiff,
+      width: 4032,
+      height: 3024,
+      includeExtras: true,
+    });
+
+    const origMeta = exif.parseImageMetadata(jpegBytes, "portrait.jpg");
+    assert.equal(origMeta.summary.orientation, "6 (Rotated 90 deg CW)");
+    assert.equal(origMeta.hasGps, true);
+    assert.equal(origMeta.hasExif, true);
+
+    const scrub = exif.scrubJpegLossless(jpegBytes);
+    assert.equal(scrub.verifiedClean, true);
+    assert.equal(scrub.preservedOrientation, 6);
+    assert.equal(scrub.verification.summary.orientation, "6 (Rotated 90 deg CW)");
+    assert.equal(scrub.verification.hasOrientationOnlyExif, true);
+    assert.equal(scrub.verification.hasExif, false);
+    assert.equal(scrub.verification.hasGps, false);
+    assert.equal(scrub.verification.hasAnyMetadata, false);
+    assert.equal(scrub.verification.privacyRisk, "none");
+    assert.equal(scrub.verification.exifTagCount, 0);
+    assert.ok(
+      scrub.preservedSegments.some((s) => s.label === "APP1 (Orientation Only)" && s.bytes === 36),
+      "Minimal 36-byte Orientation-only APP1 must be recorded as preserved",
+    );
+
+    // Zero private strings remain anywhere in output bytes
+    const cleanBuf = Buffer.from(scrub.cleanBytes);
+    assert.equal(cleanBuf.includes(Buffer.from("Apple")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("iPhone")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("Secret Lens")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("OfflineTest")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("2026:03:14")), false);
+
+    // Pixel stream still identical byte-for-byte
+    const cleanSos = findSosSlice(scrub.cleanBytes);
+    assert.ok(cleanSos);
+    assert.equal(Buffer.compare(Buffer.from(cleanSos), sosAndPayload), 0);
+
+    // Re-scrubbing an already-cleaned portrait JPEG is idempotent
+    const rescrub = exif.scrubJpegLossless(scrub.cleanBytes);
+    assert.equal(rescrub.verifiedClean, true);
+    assert.equal(rescrub.preservedOrientation, 6);
+    assert.equal(Buffer.compare(Buffer.from(rescrub.cleanBytes), cleanBuf), 0);
+  });
+
+  it("parses ISO 23008-12 HEIC & AVIF Exif items using 4-byte TIFF offset WITHOUT Exif\\0\\0 prefix (Issue 4)", () => {
+    function makeIsoBox(type, payload) {
+      const hdr = Buffer.alloc(8);
+      hdr.writeUInt32BE(8 + payload.length, 0);
+      hdr.write(type, 4, 4, "ascii");
+      return Buffer.concat([hdr, payload]);
+    }
+
+    function buildIsobmff({ brand, width, height, exifItemPayload, infeVersion = 2, ilocVersion = 0 }) {
+      const ftypPayload = Buffer.concat([
+        Buffer.from(brand, "ascii"),
+        Buffer.alloc(4),
+        Buffer.from(brand, "ascii"),
+      ]);
+      const ftyp = makeIsoBox("ftyp", ftypPayload);
+
+      // ispe FullBox (4B v/f + 4B w + 4B h)
+      const ispePayload = Buffer.alloc(12);
+      ispePayload.writeUInt32BE(width, 4);
+      ispePayload.writeUInt32BE(height, 8);
+      const iprp = makeIsoBox("iprp", makeIsoBox("ipco", makeIsoBox("ispe", ispePayload)));
+
+      // infe box for item_ID = 2, item_type = "Exif"
+      let infePayload;
+      if (infeVersion === 2) {
+        infePayload = Buffer.alloc(13);
+        infePayload[0] = 2; // version 2
+        infePayload.writeUInt16BE(2, 4); // item_ID = 2
+        infePayload.writeUInt16BE(0, 6); // protection
+        infePayload.write("Exif", 8, 4, "ascii");
+      } else {
+        infePayload = Buffer.alloc(15);
+        infePayload[0] = 3; // version 3
+        infePayload.writeUInt32BE(2, 4); // item_ID = 2
+        infePayload.writeUInt16BE(0, 8); // protection
+        infePayload.write("Exif", 10, 4, "ascii");
+      }
+      const infe = makeIsoBox("infe", infePayload);
+
+      const iinfHeader = Buffer.alloc(infeVersion === 2 ? 6 : 8);
+      if (infeVersion === 2) {
+        iinfHeader[0] = 0; // version 0
+        iinfHeader.writeUInt16BE(1, 4);
+      } else {
+        iinfHeader[0] = 1; // version 1
+        iinfHeader.writeUInt32BE(1, 4);
+      }
+      const iinf = makeIsoBox("iinf", Buffer.concat([iinfHeader, infe]));
+
+      // Helper to build iloc given exact absolute file offset of exifItemPayload
+      function buildIloc(absOffset) {
+        const parts = [];
+        const hdr = Buffer.alloc(6);
+        hdr[0] = ilocVersion;
+        hdr[4] = 0x44; // offset_size=4, length_size=4
+        hdr[5] = 0x00; // base_offset_size=0, index_size=0
+        parts.push(hdr);
+        if (ilocVersion < 2) {
+          const cnt = Buffer.alloc(2);
+          cnt.writeUInt16BE(1, 0);
+          parts.push(cnt);
+          const id = Buffer.alloc(2);
+          id.writeUInt16BE(2, 0);
+          parts.push(id);
+        } else {
+          const cnt = Buffer.alloc(4);
+          cnt.writeUInt32BE(1, 0);
+          parts.push(cnt);
+          const id = Buffer.alloc(4);
+          id.writeUInt32BE(2, 0);
+          parts.push(id);
+        }
+        if (ilocVersion === 1 || ilocVersion === 2) {
+          parts.push(Buffer.alloc(2)); // construction_method = 0 (file offset)
+        }
+        const tail = Buffer.alloc(12);
+        tail.writeUInt16BE(0, 0); // data_reference_index
+        tail.writeUInt16BE(1, 2); // extent_count = 1
+        tail.writeUInt32BE(absOffset, 4);
+        tail.writeUInt32BE(exifItemPayload.length, 8);
+        parts.push(tail);
+        return makeIsoBox("iloc", Buffer.concat(parts));
+      }
+
+      // Compute exact offset with a placeholder iloc of same length
+      const metaFullHdr = Buffer.alloc(4);
+      const dummyMeta = makeIsoBox("meta", Buffer.concat([metaFullHdr, iprp, iinf, buildIloc(0)]));
+      const mdatHeaderSize = 8;
+      const exifAbsOffset = ftyp.length + dummyMeta.length + mdatHeaderSize;
+      const realMeta = makeIsoBox("meta", Buffer.concat([metaFullHdr, iprp, iinf, buildIloc(exifAbsOffset)]));
+      const mdat = makeIsoBox("mdat", exifItemPayload);
+
+      return Buffer.concat([ftyp, realMeta, mdat]);
+    }
+
+    // Case A: HEIC with 4-byte offset = 0 pointing DIRECTLY to II*\0 (NO Exif\0\0!)
+    const heicTiffII = buildSyntheticTiff({
+      le: true,
+      make: "Apple",
+      model: "iPhone 16 Pro",
+      lensModel: "Main 24mm",
+      dateTime: "2026:04:01 10:30:00",
+      offsetTime: "-07:00",
+      latRef: "N",
+      latDms: [[37, 1], [48, 1], [350, 10]],
+      lonRef: "W",
+      lonDms: [[122, 1], [28, 1], [420, 10]],
+      altMeters: 67,
+    });
+    const directExifBlock = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x00]), Buffer.from(heicTiffII)]);
+    const heicBytes = buildIsobmff({
+      brand: "heic",
+      width: 4032,
+      height: 3024,
+      exifItemPayload: directExifBlock,
+      infeVersion: 2,
+      ilocVersion: 0,
+    });
+
+    const heicMeta = exif.parseImageMetadata(heicBytes, "golden-gate.heic");
+    assert.equal(heicMeta.format, "HEIC");
+    assert.equal(heicMeta.hasExif, true);
+    assert.equal(heicMeta.hasGps, true);
+    assert.equal(heicMeta.privacyRisk, "high");
+    assert.equal(heicMeta.summary.camera, "Apple iPhone 16 Pro");
+    assert.equal(heicMeta.summary.dimensions, "4032 x 3024 px");
+    assert.ok(heicMeta.gps);
+    assert.ok(Math.abs(heicMeta.gps.latitude - 37.809722) < 0.0001);
+    assert.ok(Math.abs(heicMeta.gps.longitude - -122.478333) < 0.0001);
+
+    // Case B: AVIF with 4-byte offset = 4 (4 bytes padding, NO Exif\0\0!) pointing to MM\0* Big-Endian TIFF
+    const avifTiffMM = buildSyntheticTiff({
+      le: false,
+      make: "Canon",
+      model: "EOS R5 Mark II",
+      lensModel: "RF 50mm F1.2L",
+      dateTime: "2026:05:10 16:00:00",
+      offsetTime: "+02:00",
+      latRef: "N",
+      latDms: [[48, 1], [51, 1], [296, 10]],
+      lonRef: "E",
+      lonDms: [[2, 1], [17, 1], [402, 10]],
+      altMeters: 35,
+    });
+    const paddedExifBlock = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x04]), // offset = 4 bytes padding
+      Buffer.from([0x00, 0x00, 0x00, 0x00]), // 4 padding bytes (NO Exif\0\0)
+      Buffer.from(avifTiffMM),
+    ]);
+    const avifBytes = buildIsobmff({
+      brand: "avif",
+      width: 8192,
+      height: 5464,
+      exifItemPayload: paddedExifBlock,
+      infeVersion: 3,
+      ilocVersion: 2,
+    });
+
+    const avifMeta = exif.parseImageMetadata(avifBytes, "paris.avif");
+    assert.equal(avifMeta.format, "AVIF");
+    assert.equal(avifMeta.tiffEndian, "Big-endian (MM)");
+    assert.equal(avifMeta.hasExif, true);
+    assert.equal(avifMeta.hasGps, true);
+    assert.equal(avifMeta.privacyRisk, "high");
+    assert.equal(avifMeta.summary.camera, "Canon EOS R5 Mark II");
+    assert.equal(avifMeta.summary.dimensions, "8192 x 5464 px");
+    assert.ok(avifMeta.gps);
+    assert.ok(Math.abs(avifMeta.gps.latitude - 48.858222) < 0.0001);
+    assert.ok(Math.abs(avifMeta.gps.longitude - 2.2945) < 0.0001);
+  });
+
+  it("enforces explicit JPEG marker ALLOWLIST stripping GoPro APP6 GPS5 and C2PA APP11 JUMBF (Issue 6)", () => {
+    const parts = [];
+    parts.push(new Uint8Array([0xff, 0xd8])); // SOI
+    // Allowlisted APP0 JFIF
+    const jfif = Buffer.from([0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00]);
+    parts.push(makeJpegSegment(0xe0, jfif));
+    // GoPro APP6 (0xFFE6) with GPS5 telemetry - NO APP1 EXIF at all!
+    const goproApp6 = Buffer.from("GoPro\0GPS5_SECRET_COORDINATES_37.7749_-122.4194", "ascii");
+    parts.push(makeJpegSegment(0xe6, goproApp6));
+    // C2PA / JUMBF APP11 (0xFFEB)
+    const c2paApp11 = Buffer.from("JP\x00\x01jumbc2pa_SECRET_PROVENANCE_SIGNER", "ascii");
+    parts.push(makeJpegSegment(0xeb, c2paApp11));
+    // Arbitrary APP9 (0xFFE9)
+    parts.push(makeJpegSegment(0xe9, Buffer.from("VENDOR_APP9_TAG", "ascii")));
+    // Non-JFIF APP0 (should be stripped)
+    parts.push(makeJpegSegment(0xe0, Buffer.from("JFXX\0embedded-thumbnail-bytes", "ascii")));
+    // Oversized APP14 starting with "Adobe" (>12 bytes, should be stripped)
+    parts.push(makeJpegSegment(0xee, Buffer.from("Adobe\0\x64\0\0\0\0\x01EXTRA_HIDDEN_BYTES", "ascii")));
+
+    const dqt = new Uint8Array(65);
+    dqt[0] = 0;
+    dqt.fill(16, 1);
+    parts.push(makeJpegSegment(0xdb, dqt));
+    parts.push(makeJpegSegment(0xc0, new Uint8Array([0x08, 0x02, 0x00, 0x03, 0x00, 0x01, 0x01, 0x11, 0x00])));
+    parts.push(makeJpegSegment(0xc4, new Uint8Array([0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])));
+    const sosAndEoi = Buffer.from([
+      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+      0xde, 0xad, 0xbe, 0xef, 0xff, 0x00, 0xca, 0xfe,
+      0xff, 0xd9,
+    ]);
+    parts.push(sosAndEoi);
+
+    const goproJpeg = Buffer.concat(parts);
+
+    // Inspection MUST NOT mark GoPro APP6 / C2PA APP11 as Clean!
+    const meta = exif.parseImageMetadata(goproJpeg, "HERO13_0042.JPG");
+    assert.equal(meta.hasOtherAppMetadata, true);
+    assert.equal(meta.hasAnyMetadata, true);
+    assert.equal(meta.privacyRisk, "medium");
+    assert.ok(meta.metadataKinds.includes("APP6"));
+    assert.ok(meta.metadataKinds.includes("APP11"));
+    const app6Seg = meta.segments.find((s) => s.marker === 0xe6);
+    const app11Seg = meta.segments.find((s) => s.marker === 0xeb);
+    assert.ok(app6Seg && app6Seg.isMetadata === true && app6Seg.preservedOnScrub === false);
+    assert.ok(app11Seg && app11Seg.isMetadata === true && app11Seg.preservedOnScrub === false);
+
+    // Scrubbing MUST strip APP6, APP11, APP9, JFXX APP0, and oversized APP14
+    const scrub = exif.scrubJpegLossless(goproJpeg);
+    assert.equal(scrub.verifiedClean, true);
+    assert.equal(scrub.verification.hasOtherAppMetadata, false);
+    assert.equal(scrub.verification.hasAnyMetadata, false);
+    assert.equal(scrub.verification.privacyRisk, "none");
+
+    const cleanBuf = Buffer.from(scrub.cleanBytes);
+    assert.equal(cleanBuf.includes(Buffer.from("GPS5_SECRET_COORDINATES")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("c2pa_SECRET_PROVENANCE")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("VENDOR_APP9_TAG")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("JFXX")), false);
+    assert.equal(cleanBuf.includes(Buffer.from("EXTRA_HIDDEN_BYTES")), false);
+    assert.ok(cleanBuf.includes(jfif), "Allowlisted APP0 JFIF must be preserved");
+    assert.ok(cleanBuf.includes(sosAndEoi), "SOS + EOI must survive intact");
   });
 
   it("contains zero network calls or forbidden network URLs in src/ and zero em-dashes in repo", () => {
